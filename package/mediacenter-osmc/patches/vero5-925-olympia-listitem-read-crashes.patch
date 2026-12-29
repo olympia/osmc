@@ -1,0 +1,150 @@
+From 46d116c227f0508d00162c974bb381635bfe0fd8 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Sun, 22 Nov 2026 17:14:45 +1000
+Subject: [PATCH] [GUI] Fix a deadlock and two crashes when add-ons read
+ ListItem labels
+
+[FileItemList] Free cleared items outside the list lock (63eca06)
+
+Freeing an item's layouts needs the graphics context. Clearing a list
+under its lock takes the two locks in the opposite order to an add-on
+thread reading a ListItem info label, which holds the graphics context
+while it reads the media window's list, so the two can deadlock.
+
+Fixes xbmc/xbmc#30629
+
+Assisted-by: Claude
+
+[guilib] Give each thread its own control group ID collector (d2e31d0)
+
+SendControlMessage() reuses a list of collectors that only allows
+nested calls on one thread. Add-on threads get there too: reading a
+ListItem info label asks the media window for its selected item. Two
+threads using the list at once corrupt it, which crashes.
+
+Assisted-by: Claude
+
+[GUIMediaWindow] Read the list size once in GetCurrentListItem (46d116c)
+
+Add-on threads reading a ListItem info label call this while the GUI
+thread clears and refills the list, as OnFilterItems() does on every
+directory load. If the list empties between the check and the modulo,
+the division by zero crashes.
+
+Assisted-by: Claude
+
+Backported to Kodi 21.3-Omega (a3a448d) for the OSMC vero5 build from
+xbmc/xbmc#30735, through its Piers backport xbmc/xbmc#31095, its three
+commits squashed. Omega has CFileItemList in FileItem.cpp, so the
+FileItemList.cpp change is made there, with the file's
+std::unique_lock<CCriticalSection> form and a range-for in place of
+std::ranges::for_each.
+---
+ xbmc/FileItem.cpp               | 22 ++++++++++++----------
+ xbmc/guilib/GUIControlGroup.cpp |  2 ++
+ xbmc/guilib/GUIControlGroup.h   |  4 +++-
+ xbmc/windows/GUIMediaWindow.cpp |  9 ++++++---
+ 4 files changed, 23 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index 62a7890b..0b261d76 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -2292,9 +2292,9 @@ bool CFileItemList::Contains(const std::string& fileName) const
+ 
+ void CFileItemList::Clear()
+ {
+-  std::unique_lock<CCriticalSection> lock(m_lock);
+-
+   ClearItems();
++
++  std::unique_lock<CCriticalSection> lock(m_lock);
+   m_sortDescription.sortBy = SortByNone;
+   m_sortDescription.sortOrder = SortOrderNone;
+   m_sortDescription.sortAttributes = SortAttributeNone;
+@@ -2307,16 +2307,17 @@ void CFileItemList::Clear()
+ 
+ void CFileItemList::ClearItems()
+ {
+-  std::unique_lock<CCriticalSection> lock(m_lock);
++  decltype(m_items) items;
++  {
++    std::unique_lock<CCriticalSection> lock(m_lock);
++    items.swap(m_items);
++    m_map.clear();
++  }
+   // make sure we free the memory of the items (these are GUIControls which may have allocated resources)
++  // outside the lock, as freeing them needs the graphics context
+   FreeMemory();
+-  for (unsigned int i = 0; i < m_items.size(); i++)
+-  {
+-    CFileItemPtr item = m_items[i];
++  for (const auto& item : items)
+     item->FreeMemory();
+-  }
+-  m_items.clear();
+-  m_map.clear();
+ }
+ 
+ void CFileItemList::Add(CFileItemPtr pItem)
+@@ -2404,9 +2405,10 @@ void CFileItemList::Append(const CFileItemList& itemlist)
+ 
+ void CFileItemList::Assign(const CFileItemList& itemlist, bool append)
+ {
+-  std::unique_lock<CCriticalSection> lock(m_lock);
+   if (!append)
+     Clear();
++
++  std::unique_lock<CCriticalSection> lock(m_lock);
+   Append(itemlist);
+   SetPath(itemlist.GetPath());
+   SetLabel(itemlist.GetLabel());
+diff --git a/xbmc/guilib/GUIControlGroup.cpp b/xbmc/guilib/GUIControlGroup.cpp
+index 11af2ea8..cba00447 100644
+--- a/xbmc/guilib/GUIControlGroup.cpp
++++ b/xbmc/guilib/GUIControlGroup.cpp
+@@ -16,6 +16,8 @@
+ 
+ using namespace KODI;
+ 
++thread_local CGUIControlGroup::IDCollectorList CGUIControlGroup::m_idCollector;
++
+ CGUIControlGroup::CGUIControlGroup()
+ {
+   m_defaultControl = 0;
+diff --git a/xbmc/guilib/GUIControlGroup.h b/xbmc/guilib/GUIControlGroup.h
+index 5c134669..87bd7329 100644
+--- a/xbmc/guilib/GUIControlGroup.h
++++ b/xbmc/guilib/GUIControlGroup.h
+@@ -109,7 +109,9 @@ private:
+ 
+     COLLECTORTYPE m_items;
+     size_t m_stackDepth = 0;
+-  }m_idCollector;
++  };
++  // one per thread, as add-on threads send control messages too
++  static thread_local IDCollectorList m_idCollector;
+ 
+   struct IDCollector
+   {
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 608b1897..f7500dba 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -174,10 +174,13 @@ void CGUIMediaWindow::OnWindowUnload()
+ CFileItemPtr CGUIMediaWindow::GetCurrentListItem(int offset)
+ {
+   int item = m_viewControl.GetSelectedItem();
+-  if (!m_vecItems->Size() || item < 0)
++  // read once, add-on threads get here while the list is cleared and refilled
++  const int size = m_vecItems->Size();
++  if (!size || item < 0)
+     return CFileItemPtr();
+-  item = (item + offset) % m_vecItems->Size();
+-  if (item < 0) item += m_vecItems->Size();
++  item = (item + offset) % size;
++  if (item < 0)
++    item += size;
+   return m_vecItems->Get(item);
+ }
+ 
