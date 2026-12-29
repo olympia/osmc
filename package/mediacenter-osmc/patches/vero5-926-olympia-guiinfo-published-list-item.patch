@@ -1,0 +1,429 @@
+From 90b372522f177935b1c81c41ac7274e7acfbb980 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Mon, 23 Nov 2026 11:44:27 +1000
+Subject: [PATCH] [guiinfo] Give add-on threads the list item the GUI thread
+ published
+
+[messaging] Let the app thread act before a waiting sender wakes (cb7ff1f)
+
+A sender in SendMsg() carries on as soon as its message is handled. A
+function set with SetMessageHandledCallback() now runs on the app
+thread just before that, so state the sender reads next can be brought
+up to date first.
+
+Assisted-by: Claude
+
+[guiinfo] Give other threads the list item the GUI thread published (8ebd262)
+
+Add-on threads reading a default ListItem info label walk the active
+window, its controls and its list while the GUI thread changes them,
+which is how xbmc/xbmc#30629 and the crashes behind it happened. The
+GUI thread now keeps what a default lookup returns, after handling
+events and before a waiting sender wakes, and other threads take that
+item without the graphics context. Every other lookup still walks the
+windows, now as GetCurrentListItemLive().
+
+Assisted-by: Claude
+
+[python] Publish the list item before a script can read it (90b3725)
+
+A WindowXML script that changes its own list may read ListItem labels
+straight after, and a window callback may read them as soon as it
+runs. Publish at the end of the five WindowXML list calls, while the
+GUI lock is still held, and before each window callback is queued, so
+neither reads the item from before the change.
+
+Assisted-by: Claude
+
+Backported to Kodi 21.3-Omega (a3a448d) for the OSMC vero5 build from
+xbmc/xbmc#30762, its three commits squashed. Omega's
+ApplicationMessenger.h has no <atomic> include, as m_bStop is a plain
+bool there, so the context of the include hunk differs. The locks use
+the explicit std::unique_lock<CCriticalSection> form of the files.
+Applies on top of vero5-905, vero5-924 and vero5-925.
+---
+ xbmc/GUIInfoManager.cpp                 | 22 ++++++++++++++++++++++
+ xbmc/GUIInfoManager.h                   | 14 ++++++++++++++
+ xbmc/application/Application.cpp        |  8 ++++++++
+ xbmc/guilib/guiinfo/GUIInfoHelper.cpp   | 25 +++++++++++++++++++++++++
+ xbmc/guilib/guiinfo/GUIInfoHelper.h     |  5 +++++
+ xbmc/interfaces/legacy/Window.cpp       |  9 +++++++++
+ xbmc/interfaces/legacy/Window.h         |  2 ++
+ xbmc/interfaces/legacy/WindowXML.cpp    | 11 +++++++++++
+ xbmc/messaging/ApplicationMessenger.cpp |  8 ++++++++
+ xbmc/messaging/ApplicationMessenger.h   | 12 ++++++++++++
+ 10 files changed, 116 insertions(+)
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 4142c68b..b802045d 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -11185,8 +11185,30 @@ void CGUIInfoManager::SetCurrentAlbumThumb(const std::string &thumbFileName)
+   }
+ }
+ 
++void CGUIInfoManager::PublishCurrentListItem()
++{
++  std::shared_ptr<CGUIListItem> item = GUIINFO::GetCurrentListItemLive(INFO::DEFAULT_CONTEXT);
++  std::unique_lock<CCriticalSection> lock(m_publishedItemSection);
++  m_publishedItem.swap(item);
++  m_listItemPublished = true;
++}
++
++bool CGUIInfoManager::GetPublishedListItem(std::shared_ptr<CGUIListItem>& item) const
++{
++  std::unique_lock<CCriticalSection> lock(m_publishedItemSection);
++  item = m_publishedItem;
++  return m_listItemPublished;
++}
++
+ void CGUIInfoManager::Clear()
+ {
++  {
++    std::shared_ptr<CGUIListItem> item;
++    std::unique_lock<CCriticalSection> lock(m_publishedItemSection);
++    m_publishedItem.swap(item);
++    m_listItemPublished = false;
++  }
++
+   std::unique_lock<CCriticalSection> lock(m_critInfo);
+   m_skinVariableStrings.clear();
+ 
+diff --git a/xbmc/GUIInfoManager.h b/xbmc/GUIInfoManager.h
+index c47f3c99..27bff88a 100644
+--- a/xbmc/GUIInfoManager.h
++++ b/xbmc/GUIInfoManager.h
+@@ -64,6 +64,16 @@ public:
+   void Clear();
+   void ResetCache();
+ 
++  /*! \brief Keep the item a default ListItem lookup returns now, for other threads to read.
++   Call it on the app thread, or while holding the frame move guard, after a change and
++   before another thread is told about it.
++   */
++  void PublishCurrentListItem();
++  /*! \brief Get the item kept by PublishCurrentListItem(), from any thread.
++   \return false if no item was kept yet
++   */
++  bool GetPublishedListItem(std::shared_ptr<CGUIListItem>& item) const;
++
+   // KODI::MESSAGING::IMessageTarget implementation
+   int GetMessageMask() override;
+   void OnApplicationMessage(KODI::MESSAGING::ThreadMessage* pMsg) override;
+@@ -234,6 +244,10 @@ private:
+   std::vector<KODI::GUILIB::GUIINFO::CGUIInfo> m_multiInfo;
+   mutable CCriticalSection m_critMultiInfo;
+ 
++  mutable CCriticalSection m_publishedItemSection;
++  std::shared_ptr<CGUIListItem> m_publishedItem;
++  bool m_listItemPublished = false;
++
+   // Current playing stuff
+   CFileItem* m_currentFile;
+ 
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index a757f56e..5b18cf6f 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -358,6 +358,12 @@ bool CApplication::Create()
+   appMessenger->RegisterReceiver(&CServiceBroker::GetPlaylistPlayer());
+   appMessenger->SetGUIThread(CThread::GetCurrentThreadId());
+   appMessenger->SetProcessThread(CThread::GetCurrentThreadId());
++  appMessenger->SetMessageHandledCallback(
++      []
++      {
++        if (CGUIComponent* gui = CServiceBroker::GetGUI())
++          gui->GetInfoManager().PublishCurrentListItem();
++      });
+ 
+   // copy required files
+   CUtil::CopyUserDataIfNeeded("special://masterprofile/", "RssFeeds.xml");
+@@ -1895,6 +1901,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
+       m_pInertialScrollingHandler->ProcessInertialScroll(frameTime);
+       appPlayer->GetSeekHandler().FrameMove();
+     }
++    // for ListItem labels read from other threads
++    CServiceBroker::GetGUI()->GetInfoManager().PublishCurrentListItem();
+ 
+     // Open the door for external calls e.g python exactly here.
+     // Window size can be between 2 and 10ms and depends on number of continuous requests
+diff --git a/xbmc/guilib/guiinfo/GUIInfoHelper.cpp b/xbmc/guilib/guiinfo/GUIInfoHelper.cpp
+index 7ad7e1f2..c342f2ec 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoHelper.cpp
++++ b/xbmc/guilib/guiinfo/GUIInfoHelper.cpp
+@@ -9,6 +9,7 @@
+ #include "GUIInfoHelper.h"
+ 
+ #include "FileItem.h"
++#include "GUIInfoManager.h"
+ #include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
+ #include "guilib/GUIComponent.h"
+@@ -17,6 +18,8 @@
+ #include "guilib/IGUIContainer.h"
+ #include "guilib/LocalizeStrings.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "interfaces/info/Info.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "playlists/PlayList.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+@@ -165,6 +168,28 @@ std::shared_ptr<CGUIListItem> GetCurrentListItem(int contextWindow,
+                                                  int containerId /* = 0 */,
+                                                  int itemOffset /* = 0 */,
+                                                  unsigned int itemFlags /* = 0 */)
++{
++  const bool defaultLookup =
++      containerId == 0 && itemOffset == 0 && !(itemFlags & INFOFLAG_LISTITEM_CONTAINER) &&
++      !(itemFlags & INFOFLAG_LISTITEM_ABSOLUTE) && !(itemFlags & INFOFLAG_LISTITEM_POSITION);
++
++  // other threads get the item the GUI thread last published, so they never walk
++  // the windows and lists while the GUI thread changes them
++  if (defaultLookup && contextWindow == INFO::DEFAULT_CONTEXT &&
++      !CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    std::shared_ptr<CGUIListItem> item;
++    if (CServiceBroker::GetGUI()->GetInfoManager().GetPublishedListItem(item))
++      return item;
++  }
++
++  return GetCurrentListItemLive(contextWindow, containerId, itemOffset, itemFlags);
++}
++
++std::shared_ptr<CGUIListItem> GetCurrentListItemLive(int contextWindow,
++                                                     int containerId /* = 0 */,
++                                                     int itemOffset /* = 0 */,
++                                                     unsigned int itemFlags /* = 0 */)
+ {
+   // Add-ons ask for list items from their own threads, and the window and its
+   // controls can change under them unless the GUI is locked
+diff --git a/xbmc/guilib/guiinfo/GUIInfoHelper.h b/xbmc/guilib/guiinfo/GUIInfoHelper.h
+index 5fd0d2d3..33368590 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoHelper.h
++++ b/xbmc/guilib/guiinfo/GUIInfoHelper.h
+@@ -37,6 +37,11 @@ std::shared_ptr<CGUIListItem> GetCurrentListItem(int contextWindow,
+                                                  int containerId = 0,
+                                                  int itemOffset = 0,
+                                                  unsigned int itemFlags = 0);
++//! The locked walk GetCurrentListItem() falls back to, and what a publisher calls directly
++std::shared_ptr<CGUIListItem> GetCurrentListItemLive(int contextWindow,
++                                                     int containerId = 0,
++                                                     int itemOffset = 0,
++                                                     unsigned int itemFlags = 0);
+ 
+ std::string GetFileInfoLabelValueFromPath(int info, const std::string& filenameAndPath);
+ 
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index 5107645c..7c9b6d22 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "Window.h"
+ 
++#include "GUIInfoManager.h"
+ #include "ServiceBroker.h"
+ #include "WindowException.h"
+ #include "WindowInterceptor.h"
+@@ -381,6 +382,12 @@ namespace XBMCAddon
+         m_actionEvent.Set();
+     }
+ 
++    void Window::PublishListItem()
++    {
++      XBMC_TRACE;
++      CServiceBroker::GetGUI()->GetInfoManager().PublishCurrentListItem();
++    }
++
+     bool Window::WaitForActionEvent(unsigned int milliseconds)
+     {
+       XBMC_TRACE;
+@@ -405,6 +412,7 @@ namespace XBMCAddon
+         return ret;
+ 
+       AddonClass::Ref<Action> inf(new Action(action));
++      PublishListItem();
+       invokeCallback(new CallbackFunction<Window,AddonClass::Ref<Action> >(this,&Window::onAction,inf.get()));
+       PulseActionEvent();
+ 
+@@ -463,6 +471,7 @@ namespace XBMCAddon
+             // currently we only accept messages from a button or controllist with a select action
+             if (inf->canAcceptMessages(message.GetParam1()))
+             {
++              PublishListItem();
+               invokeCallback(new CallbackFunction<Window,AddonClass::Ref<Control> >(this,&Window::onControl,inf.get()));
+               PulseActionEvent();
+ 
+diff --git a/xbmc/interfaces/legacy/Window.h b/xbmc/interfaces/legacy/Window.h
+index b30be7ba..6e6f15ce 100644
+--- a/xbmc/interfaces/legacy/Window.h
++++ b/xbmc/interfaces/legacy/Window.h
+@@ -244,6 +244,8 @@ namespace XBMCAddon
+       Control* GetControlById(int iControlId, CCriticalSection* gc);
+ 
+       SWIGHIDDENVIRTUAL void PulseActionEvent();
++      // before the script can run: it may read ListItem labels straight away
++      SWIGHIDDENVIRTUAL void PublishListItem();
+       SWIGHIDDENVIRTUAL bool WaitForActionEvent(unsigned int milliseconds);
+ #endif
+ 
+diff --git a/xbmc/interfaces/legacy/WindowXML.cpp b/xbmc/interfaces/legacy/WindowXML.cpp
+index 65dc6c47..076374a4 100644
+--- a/xbmc/interfaces/legacy/WindowXML.cpp
++++ b/xbmc/interfaces/legacy/WindowXML.cpp
+@@ -185,6 +185,7 @@ namespace XBMCAddon
+           A(m_viewControl).SetItems(*(A(m_vecItems)));
+         }
+         //----------------------------------------------------
++        PublishListItem();
+       }
+     }
+ 
+@@ -199,6 +200,7 @@ namespace XBMCAddon
+         A(m_vecItems)->Add(fileItem);
+       }
+       A(m_viewControl).SetItems(*(A(m_vecItems)));
++      PublishListItem();
+     }
+ 
+ 
+@@ -209,6 +211,7 @@ namespace XBMCAddon
+       XBMCAddonUtils::GuiLock lock(languageHook, false);
+       A(m_vecItems)->Remove(position);
+       A(m_viewControl).SetItems(*(A(m_vecItems)));
++      PublishListItem();
+     }
+ 
+     int WindowXML::getCurrentListPosition()
+@@ -224,6 +227,7 @@ namespace XBMCAddon
+       XBMC_TRACE;
+       XBMCAddonUtils::GuiLock lock(languageHook, false);
+       A(m_viewControl).SetSelectedItem(position);
++      PublishListItem();
+     }
+ 
+     ListItem* WindowXML::getListItem(int position)
+@@ -262,6 +266,7 @@ namespace XBMCAddon
+       A(ClearFileItems());
+ 
+       A(m_viewControl).SetItems(*(A(m_vecItems)));
++      PublishListItem();
+     }
+ 
+     void WindowXML::setContainerProperty(const String& key, const String& value)
+@@ -293,6 +298,7 @@ namespace XBMCAddon
+                                                  //  the CGUIMediaWindow::OnAction and calls directly to
+                                                  //  CGUIWindow::OnAction
+       AddonClass::Ref<Action> inf(new Action(action));
++      PublishListItem();
+       invokeCallback(new CallbackFunction<WindowXML,AddonClass::Ref<Action> >(this,&WindowXML::onAction,inf.get()));
+       PulseActionEvent();
+       return ret;
+@@ -319,6 +325,7 @@ namespace XBMCAddon
+       case GUI_MSG_WINDOW_INIT:
+         {
+           ref(window)->OnMessage(message);
++          PublishListItem();
+           invokeCallback(new CallbackFunction<WindowXML>(this,&WindowXML::onInit));
+           PulseActionEvent();
+           return true;
+@@ -336,6 +343,7 @@ namespace XBMCAddon
+           // check if our focused control is one of our category buttons
+           int iControl=message.GetControlId();
+ 
++          PublishListItem();
+           invokeCallback(new CallbackFunction<WindowXML,int>(this,&WindowXML::onFocus,iControl));
+           PulseActionEvent();
+         }
+@@ -381,12 +389,14 @@ namespace XBMCAddon
+             {
+               if ((controlClicked->IsContainer() && (message.GetParam1() == ACTION_SELECT_ITEM || message.GetParam1() == ACTION_MOUSE_LEFT_CLICK)) || !controlClicked->IsContainer())
+               {
++                PublishListItem();
+                 invokeCallback(new CallbackFunction<WindowXML,int>(this,&WindowXML::onClick,iControl));
+                 PulseActionEvent();
+                 return true;
+               }
+               else if (controlClicked->IsContainer() && message.GetParam1() == ACTION_MOUSE_DOUBLE_CLICK)
+               {
++                PublishListItem();
+                 invokeCallback(new CallbackFunction<WindowXML,int>(this,&WindowXML::onDoubleClick,iControl));
+                 PulseActionEvent();
+                 return true;
+@@ -394,6 +404,7 @@ namespace XBMCAddon
+               else if (controlClicked->IsContainer() && message.GetParam1() == ACTION_MOUSE_RIGHT_CLICK)
+               {
+                 AddonClass::Ref<Action> inf(new Action(CAction(ACTION_CONTEXT_MENU)));
++                PublishListItem();
+                 invokeCallback(new CallbackFunction<WindowXML,AddonClass::Ref<Action> >(this,&WindowXML::onAction,inf.get()));
+                 PulseActionEvent();
+                 return true;
+diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
+index d9eab614..0163cb12 100644
+--- a/xbmc/messaging/ApplicationMessenger.cpp
++++ b/xbmc/messaging/ApplicationMessenger.cpp
+@@ -217,7 +217,11 @@ void CApplicationMessenger::ProcessMessages()
+     ProcessMessage(pMsg);
+ 
+     if (waitEvent)
++    {
++      if (m_messageHandled)
++        m_messageHandled();
+       waitEvent->Set();
++    }
+     delete pMsg;
+ 
+     lock.lock();
+@@ -264,7 +268,11 @@ void CApplicationMessenger::ProcessWindowMessages()
+ 
+     ProcessMessage(pMsg);
+     if (waitEvent)
++    {
++      if (m_messageHandled)
++        m_messageHandled();
+       waitEvent->Set();
++    }
+     delete pMsg;
+ 
+     lock.lock();
+diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
+index 58254584..205d18a3 100644
+--- a/xbmc/messaging/ApplicationMessenger.h
++++ b/xbmc/messaging/ApplicationMessenger.h
+@@ -12,10 +12,12 @@
+ #include "messaging/ThreadMessage.h"
+ #include "threads/Thread.h"
+ 
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <queue>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ // clang-format off
+@@ -428,6 +430,15 @@ public:
+   //! \brief Returns true if this is the process / app loop thread.
+   bool IsProcessThread() const;
+ 
++  /*!
++   * \brief Set a function the process thread calls after handling a message that a sender
++   * waits for, just before the sender wakes up
++   */
++  void SetMessageHandledCallback(std::function<void()> callback)
++  {
++    m_messageHandled = std::move(callback);
++  }
++
+ private:
+   CApplicationMessenger(const CApplicationMessenger&) = delete;
+   CApplicationMessenger const& operator=(CApplicationMessenger const&) = delete;
+@@ -442,6 +453,7 @@ private:
+   std::thread::id m_guiThreadId;
+   std::thread::id m_processThreadId;
+   bool m_bStop{ false };
++  std::function<void()> m_messageHandled;
+ };
+ }
+ }
