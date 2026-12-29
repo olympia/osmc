@@ -1,0 +1,313 @@
+From 400cbba6f7b9c5fff81c863e5d3542f4220e8cb8 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Sun, 4 Oct 2026 07:04:33 +1000
+Subject: [PATCH] [python] Release the GIL in xbmc.getInfoLabel() and
+ getInfoImage()
+
+[python] Release the GIL in xbmc.getInfoLabel() and getInfoImage() (9d1c26c)
+
+Both call CGUIInfoManager directly with the GIL still held. Many info
+providers take the GUI lock on the way, for example anything that goes
+through CGUIWindowManager::GetActiveWindowOrDialog() or GetWindow().
+
+Since f939fe0460c the main thread can block on network I/O while it
+holds that lock: CDirectoryFactory::Create() stats the item before
+playback. When the item resolves to a URL served by a Python add-on
+(a local media proxy, for example), the service cannot answer without
+the GIL, the GIL holder waits for the GUI lock, and Kodi freezes until
+curl gives up after 60 s. Any add-on polling an info label from a
+background thread, as skin helpers do, is enough to trigger it.
+
+Wrap both calls in a DelayedCallGuard, as executeJSONRPC() does, so the
+GIL is released while the label is evaluated.
+
+Assisted-By: Claude
+
+[skin] Guard skin setting registration and access with a lock (400cbba)
+
+CSkinInfo registers Skin.String() and Skin.HasSetting() names on first
+use by inserting into m_strings and m_bools, and reads them with plain
+map lookups. None of this is synchronized, so a Python thread
+translating a new name races the render thread evaluating skin labels,
+and two Python threads can now race each other since the GIL is
+released around info label evaluation.
+
+Guard the maps with a critical section and return string values by copy
+so no reference escapes the lock. Release the lock before triggering a
+save: restarting the save timer joins its thread, and that thread needs
+the lock to serialize the settings. Give the save timer its own lock,
+since CTimer::Start() is not safe to call from two threads at once.
+
+Assisted-By: Claude
+
+Backported to Kodi 21.3-Omega (a3a448d) for the OSMC vero5 build from
+xbmc/xbmc#29548, through its Piers backport xbmc/xbmc#29849, its two
+commits squashed. f939fe0460c is not in Omega, but an add-on thread
+already waited for the GUI lock with the GIL held there, through
+CGUIWindowManager::GetWindow(), and vero5-924 holds that lock for the
+whole list item lookup. The CSkinInfo locks are added to Omega's loops
+over map pairs, CSkinSettings::GetString() returns the copy it gets
+from g_SkinInfo, and the locks use the explicit
+std::unique_lock<CCriticalSection> form used in Omega.
+---
+ xbmc/addons/Skin.cpp                  | 26 ++++++++++++++++++++++++--
+ xbmc/addons/Skin.h                    |  4 +++-
+ xbmc/interfaces/legacy/ModuleXbmc.cpp |  2 ++
+ xbmc/settings/SkinSettings.cpp        |  2 +-
+ xbmc/settings/SkinSettings.h          |  2 +-
+ 5 files changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/addons/Skin.cpp b/xbmc/addons/Skin.cpp
+index a6192d902b..9472090dc0 100644
+--- a/xbmc/addons/Skin.cpp
++++ b/xbmc/addons/Skin.cpp
+@@ -70,6 +70,7 @@ public:
+ private:
+   CAddon &m_addon;
+   CTimer m_timer;
++  CCriticalSection m_critical;
+ };
+ 
+ bool CSkinSetting::Serialize(TiXmlElement* parent) const
+@@ -632,6 +633,7 @@ void CSkinInfo::ToggleDebug()
+ 
+ int CSkinInfo::TranslateString(const std::string &setting)
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   // run through and see if we have this setting
+   for (const auto& it : m_strings)
+   {
+@@ -661,21 +663,24 @@ int CSkinInfo::GetInt(int setting) const
+   return settingValueInt;
+ }
+ 
+-const std::string& CSkinInfo::GetString(int setting) const
++std::string CSkinInfo::GetString(int setting) const
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   const auto& it = m_strings.find(setting);
+   if (it != m_strings.end())
+     return it->second->value;
+ 
+-  return StringUtils::Empty;
++  return {};
+ }
+ 
+ void CSkinInfo::SetString(int setting, const std::string &label)
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   auto&& it = m_strings.find(setting);
+   if (it != m_strings.end())
+   {
+     it->second->value = label;
++    lock.unlock();
+     m_settingsUpdateHandler->TriggerSave();
+     return;
+   }
+@@ -686,6 +691,7 @@ void CSkinInfo::SetString(int setting, const std::string &label)
+ 
+ int CSkinInfo::TranslateBool(const std::string &setting)
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   // run through and see if we have this setting
+   for (const auto& it : m_bools)
+   {
+@@ -699,6 +705,7 @@ int CSkinInfo::TranslateBool(const std::string &setting)
+ 
+   int number = m_bools.size() + m_strings.size();
+   m_bools.insert(std::pair<int, CSkinSettingBoolPtr>(number, skinBool));
++  lock.unlock();
+   m_settingsUpdateHandler->TriggerSave();
+ 
+   return number;
+@@ -706,6 +713,7 @@ int CSkinInfo::TranslateBool(const std::string &setting)
+ 
+ bool CSkinInfo::GetBool(int setting) const
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   const auto& it = m_bools.find(setting);
+   if (it != m_bools.end())
+     return it->second->value;
+@@ -716,10 +724,12 @@ bool CSkinInfo::GetBool(int setting) const
+ 
+ void CSkinInfo::SetBool(int setting, bool set)
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   auto&& it = m_bools.find(setting);
+   if (it != m_bools.end())
+   {
+     it->second->value = set;
++    lock.unlock();
+     m_settingsUpdateHandler->TriggerSave();
+     return;
+   }
+@@ -730,6 +740,7 @@ void CSkinInfo::SetBool(int setting, bool set)
+ 
+ std::set<CSkinSettingPtr> CSkinInfo::GetSkinSettings() const
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   std::set<CSkinSettingPtr> settings;
+ 
+   for (const auto& setting : m_settings)
+@@ -740,6 +751,7 @@ std::set<CSkinSettingPtr> CSkinInfo::GetSkinSettings() const
+ 
+ CSkinSettingPtr CSkinInfo::GetSkinSetting(const std::string& settingId)
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   const auto& it = m_settings.find(settingId);
+   if (it != m_settings.end())
+     return it->second;
+@@ -749,6 +761,7 @@ CSkinSettingPtr CSkinInfo::GetSkinSetting(const std::string& settingId)
+ 
+ std::shared_ptr<const CSkinSetting> CSkinInfo::GetSkinSetting(const std::string& settingId) const
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   const auto& it = m_settings.find(settingId);
+   if (it != m_settings.end())
+     return it->second;
+@@ -758,12 +771,14 @@ std::shared_ptr<const CSkinSetting> CSkinInfo::GetSkinSetting(const std::string&
+ 
+ void CSkinInfo::Reset(const std::string &setting)
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   // run through and see if we have this setting as a string
+   for (auto& it : m_strings)
+   {
+     if (StringUtils::EqualsNoCase(setting, it.second->name))
+     {
+       it.second->value.clear();
++      lock.unlock();
+       m_settingsUpdateHandler->TriggerSave();
+       return;
+     }
+@@ -775,6 +790,7 @@ void CSkinInfo::Reset(const std::string &setting)
+     if (StringUtils::EqualsNoCase(setting, it.second->name))
+     {
+       it.second->value = false;
++      lock.unlock();
+       m_settingsUpdateHandler->TriggerSave();
+       return;
+     }
+@@ -783,6 +799,7 @@ void CSkinInfo::Reset(const std::string &setting)
+ 
+ void CSkinInfo::Reset()
+ {
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   // clear all the settings and strings from this skin.
+   for (auto& it : m_bools)
+     it.second->value = false;
+@@ -790,6 +807,7 @@ void CSkinInfo::Reset()
+   for (auto& it : m_strings)
+     it.second->value.clear();
+ 
++  lock.unlock();
+   m_settingsUpdateHandler->TriggerSave();
+ }
+ 
+@@ -840,6 +858,7 @@ bool CSkinInfo::SettingsLoaded(AddonInstanceId id /* = ADDON_SETTINGS_ID */) con
+   if (id != ADDON_SETTINGS_ID)
+     return false;
+ 
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   return !m_strings.empty() || !m_bools.empty();
+ }
+ 
+@@ -854,6 +873,7 @@ bool CSkinInfo::SettingsFromXML(const CXBMCTinyXML& doc,
+     return false;
+   }
+ 
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   m_settings.clear();
+   m_strings.clear();
+   m_bools.clear();
+@@ -894,6 +914,7 @@ bool CSkinInfo::SettingsToXML(CXBMCTinyXML& doc, AddonInstanceId id /* = ADDON_S
+   }
+ 
+   TiXmlElement* settingsElement = settingsNode->ToElement();
++  std::unique_lock<CCriticalSection> lock(m_settingsCritical);
+   for (const auto& it : m_bools)
+   {
+     if (!it.second->Serialize(settingsElement))
+@@ -916,6 +937,7 @@ void CSkinSettingUpdateHandler::OnTimeout()
+ 
+ void CSkinSettingUpdateHandler::TriggerSave()
+ {
++  std::unique_lock<CCriticalSection> lock(m_critical);
+   if (m_timer.IsRunning())
+     m_timer.Restart();
+   else
+diff --git a/xbmc/addons/Skin.h b/xbmc/addons/Skin.h
+index 5ee51002c0..420350da38 100644
+--- a/xbmc/addons/Skin.h
++++ b/xbmc/addons/Skin.h
+@@ -11,6 +11,7 @@
+ #include "addons/Addon.h"
+ #include "addons/gui/skin/SkinTimerManager.h"
+ #include "guilib/GUIIncludes.h" // needed for the GUIInclude member
++#include "threads/CriticalSection.h"
+ #include "windowing/GraphicContext.h" // needed for the RESOLUTION members
+ 
+ #include <map>
+@@ -212,7 +213,7 @@ public:
+   bool HasUserSettings(AddonInstanceId id = ADDON_SETTINGS_ID) override { return false; }
+ 
+   int TranslateString(const std::string &setting);
+-  const std::string& GetString(int setting) const;
++  std::string GetString(int setting) const;
+   void SetString(int setting, const std::string &label);
+ 
+   int TranslateBool(const std::string &setting);
+@@ -289,6 +290,7 @@ private:
+   std::map<int, CSkinSettingStringPtr> m_strings;
+   std::map<int, CSkinSettingBoolPtr> m_bools;
+   std::map<std::string, CSkinSettingPtr> m_settings;
++  mutable CCriticalSection m_settingsCritical;
+   std::unique_ptr<CSkinSettingUpdateHandler> m_settingsUpdateHandler;
+ };
+ 
+diff --git a/xbmc/interfaces/legacy/ModuleXbmc.cpp b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+index a8414ef910..0e58164104 100644
+--- a/xbmc/interfaces/legacy/ModuleXbmc.cpp
++++ b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+@@ -322,6 +322,7 @@ namespace XBMCAddon
+     String getInfoLabel(const char* cLine)
+     {
+       XBMC_TRACE;
++      DelayedCallGuard dg;
+       if (!cLine)
+       {
+         String ret;
+@@ -341,6 +342,7 @@ namespace XBMCAddon
+     String getInfoImage(const char * infotag)
+     {
+       XBMC_TRACE;
++      DelayedCallGuard dg;
+       if (!infotag)
+         {
+           String ret;
+diff --git a/xbmc/settings/SkinSettings.cpp b/xbmc/settings/SkinSettings.cpp
+index 1f8216c199..67c34fc520 100644
+--- a/xbmc/settings/SkinSettings.cpp
++++ b/xbmc/settings/SkinSettings.cpp
+@@ -42,7 +42,7 @@ int CSkinSettings::TranslateString(const std::string &setting)
+   return g_SkinInfo->TranslateString(setting);
+ }
+ 
+-const std::string& CSkinSettings::GetString(int setting) const
++std::string CSkinSettings::GetString(int setting) const
+ {
+   return g_SkinInfo->GetString(setting);
+ }
+diff --git a/xbmc/settings/SkinSettings.h b/xbmc/settings/SkinSettings.h
+index 9ade2458d9..c492183ca9 100644
+--- a/xbmc/settings/SkinSettings.h
++++ b/xbmc/settings/SkinSettings.h
+@@ -30,7 +30,7 @@ public:
+   void MigrateSettings(const std::shared_ptr<ADDON::CSkinInfo>& skin);
+ 
+   int TranslateString(const std::string &setting);
+-  const std::string& GetString(int setting) const;
++  std::string GetString(int setting) const;
+   void SetString(int setting, const std::string &label);
+ 
+   int TranslateBool(const std::string &setting);
