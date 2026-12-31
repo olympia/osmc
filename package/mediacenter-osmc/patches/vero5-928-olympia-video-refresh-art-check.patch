@@ -1,0 +1,102 @@
+From abe0657d2eb4d177f749375026e8c9b0260f3301 Mon Sep 17 00:00:00 2001
+From: olympia <olympia@xbmc.org>
+Date: Thu, 31 Dec 2026 19:03:23 +0100
+Subject: [PATCH] [Video] Do not reload the images before an info refresh
+
+[Video] Check an item's art for changes as its refresh starts (0ac8b4f)
+
+A refresh invalidates the cached copies of the item's art, but by
+default the scan caches the art again only late: a season's after all
+of its episodes, and art other than posters, thumbs, banners and keyart
+at the end of the scan. An image replaced under the same file name then
+still shows its old copy in the information dialog that reopens after
+the refresh. So far only the reload of the window's images before the
+refresh started this check earlier, and only for the art the window
+showed.
+
+Check the invalidated art for changes right away, so that a changed file
+is cached again while the refresh runs. Only art that Kodi also checks
+for changes when it shows it is checked. The art is now invalidated
+under the key the texture cache stores it with, which differs from the
+art's url for an image:// url without options.
+
+[Video] Do not reload the images before an info refresh (db2dbbf)
+
+The Videos window freed the item's list layout and all of its image
+textures before the modal refresh started. A skin showing the fanart of
+the focused item, such as the Fanart view of Confluence, reloaded it
+before the refresh asked whether to use the locally stored information.
+
+That reload mattered only because the window loaded its images again
+during the refresh, which started the check of an image replaced under
+the same file name. The refresh job now starts that check itself. The
+reload after the refresh still runs.
+
+Backported to Kodi 21.3-Omega (a3a448d) for the OSMC vero5 build from
+branch video-info-refresh-skip-early-reload of olympia/xbmc (db2dbbf),
+its two commits squashed; no pull request is open yet.
+
+Omega has no IMAGE_FILES::ToCacheKey(), the texture cache keys its rows
+with CTextureUtils::UnwrapImageURL(), so the art is invalidated and
+looked up under that. Omega's scan checks the item's own art for changes
+while it scans it, and season art not at all, so the comment above the
+new loop says that the scan may check it later or not at all.
+---
+ xbmc/video/jobs/VideoLibraryRefreshingJob.cpp | 14 +++++++++++++-
+ xbmc/video/windows/GUIWindowVideoBase.cpp     |  2 --
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+index c660aa2..433db4e 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "FileItem.h"
+ #include "ServiceBroker.h"
++#include "TextureCache.h"
+ #include "TextureDatabase.h"
+ #include "URL.h"
+ #include "Util.h"
+@@ -351,14 +352,25 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+     }
+ 
+     // before we start downloading all the necessary information cleanup any existing artwork and hashes
++    std::vector<std::string> cachedArt;
+     CTextureDatabase textureDb;
+     if (textureDb.Open())
+     {
+       for (const auto& artwork : m_item->GetArt())
+-        textureDb.InvalidateCachedTexture(artwork.second);
++      {
++        const std::string cacheKey{CTextureUtils::UnwrapImageURL(artwork.second)};
++        textureDb.InvalidateCachedTexture(cacheKey);
++        // only an image whose file is checked for changes has a hash
++        if (CTextureDetails details;
++            textureDb.GetCachedTexture(cacheKey, details) && !details.hash.empty())
++          cachedArt.push_back(artwork.second);
++      }
+ 
+       textureDb.Close();
+     }
++    // check the art for changes now, the scan may check it later or not at all
++    for (const std::string& url : cachedArt)
++      CServiceBroker::GetTextureCache()->BackgroundCacheImage(url);
+     m_item->ClearArt();
+ 
+     // put together the list of items to refresh
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 9431052..15aa840 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -496,10 +496,8 @@ bool CGUIWindowVideoBase::ShowInfo(const CFileItemPtr& item2,
+   // 3. Run a loop so that if we Refresh we re-run this block
+   do
+   {
+-    // reload images
+     //! !todo we need this to update images in video info dialog immediatly after refresh, but why?
+     CGUIMessage reload(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS, 0, item);
+-    OnMessage(reload);
+ 
+     if (!CVideoLibraryQueue::GetInstance().RefreshItemModal(item, needsRefresh,
+                                                             pDlgInfo->RefreshAll()))
