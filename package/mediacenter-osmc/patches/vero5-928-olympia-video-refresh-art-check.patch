@@ -1,9 +1,9 @@
-From abe0657d2eb4d177f749375026e8c9b0260f3301 Mon Sep 17 00:00:00 2001
+From 265347c730221a55617ff6a61943977bdaf38e26 Mon Sep 17 00:00:00 2001
 From: olympia <olympia@xbmc.org>
 Date: Thu, 31 Dec 2026 19:03:23 +0100
 Subject: [PATCH] [Video] Do not reload the images before an info refresh
 
-[Video] Check an item's art for changes as its refresh starts (0ac8b4f)
+[Video] Check an item's art for changes as its refresh starts (977fe767fc)
 
 A refresh invalidates the cached copies of the item's art, but by
 default the scan caches the art again only late: a season's after all
@@ -20,7 +20,11 @@ for changes when it shows it is checked. The art is now invalidated
 under the key the texture cache stores it with, which differs from the
 art's url for an image:// url without options.
 
-[Video] Do not reload the images before an info refresh (db2dbbf)
+A movie set refresh and the lookup of a tv show, season or music video
+by an id in its name returned before the art was invalidated, so they
+now invalidate and check it as well.
+
+[Video] Do not reload the images before an info refresh (c2fc993ada)
 
 The Videos window freed the item's list layout and all of its image
 textures before the modal refresh started. A skin showing the fanart of
@@ -33,21 +37,22 @@ the same file name. The refresh job now starts that check itself. The
 reload after the refresh still runs.
 
 Backported to Kodi 21.3-Omega (a3a448d) for the OSMC vero5 build from
-branch video-info-refresh-skip-early-reload of olympia/xbmc (db2dbbf),
-its two commits squashed; no pull request is open yet.
+xbmc/xbmc#31883, its two commits squashed.
 
 Omega has no IMAGE_FILES::ToCacheKey(), the texture cache keys its rows
 with CTextureUtils::UnwrapImageURL(), so the art is invalidated and
 looked up under that. Omega's scan checks the item's own art for changes
 while it scans it, and season art not at all, so the comment above the
-new loop says that the scan may check it later or not at all.
+new function says that the scan may check it later or not at all.
+Omega has no movie set refresh, so only the lookup by an id in the name
+gets the new call.
 ---
- xbmc/video/jobs/VideoLibraryRefreshingJob.cpp | 14 +++++++++++++-
+ xbmc/video/jobs/VideoLibraryRefreshingJob.cpp | 34 ++++++++++++++-----
  xbmc/video/windows/GUIWindowVideoBase.cpp     |  2 --
- 2 files changed, 13 insertions(+), 3 deletions(-)
+ 2 files changed, 26 insertions(+), 10 deletions(-)
 
 diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
-index c660aa2..433db4e 100644
+index c660aa2..4ea9c4e 100644
 --- a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
 +++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
 @@ -10,6 +10,7 @@
@@ -58,30 +63,57 @@ index c660aa2..433db4e 100644
  #include "TextureDatabase.h"
  #include "URL.h"
  #include "Util.h"
-@@ -351,14 +352,25 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+@@ -102,6 +103,29 @@ bool HasLocalArt(const CFileItem& item, CONTENT_TYPE content, bool useFolderName
+ 
+   return !art.empty();
+ }
++
++// The scan may check the art later or not at all
++void CheckArtForChanges(const CFileItem& item)
++{
++  std::vector<std::string> cachedArt;
++  CTextureDatabase textureDb;
++  if (textureDb.Open())
++  {
++    for (const auto& artwork : item.GetArt())
++    {
++      const std::string cacheKey{CTextureUtils::UnwrapImageURL(artwork.second)};
++      textureDb.InvalidateCachedTexture(cacheKey);
++      // only an image whose file is checked for changes has a hash
++      if (CTextureDetails details;
++          textureDb.GetCachedTexture(cacheKey, details) && !details.hash.empty())
++        cachedArt.push_back(artwork.second);
++    }
++
++    textureDb.Close();
++  }
++  for (const std::string& url : cachedArt)
++    CServiceBroker::GetTextureCache()->BackgroundCacheImage(url);
++}
+ } // unnamed namespace
+ 
+ CVideoLibraryRefreshingJob::CVideoLibraryRefreshingJob(std::shared_ptr<CFileItem> item,
+@@ -261,6 +285,7 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+       // try adding by filename identifier
+       if (scraper->IsPython() && CUtil::HasFilenameIdentifier(itemTitle))
+       {
++        CheckArtForChanges(*m_item);
+         CFileItemList items;
+         items.Add(m_item);
+         items.SetPath(m_item->m_bIsFolder ? URIUtils::GetParentPath(m_item->GetPath())
+@@ -351,14 +376,7 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
      }
  
      // before we start downloading all the necessary information cleanup any existing artwork and hashes
-+    std::vector<std::string> cachedArt;
-     CTextureDatabase textureDb;
-     if (textureDb.Open())
-     {
-       for (const auto& artwork : m_item->GetArt())
+-    CTextureDatabase textureDb;
+-    if (textureDb.Open())
+-    {
+-      for (const auto& artwork : m_item->GetArt())
 -        textureDb.InvalidateCachedTexture(artwork.second);
-+      {
-+        const std::string cacheKey{CTextureUtils::UnwrapImageURL(artwork.second)};
-+        textureDb.InvalidateCachedTexture(cacheKey);
-+        // only an image whose file is checked for changes has a hash
-+        if (CTextureDetails details;
-+            textureDb.GetCachedTexture(cacheKey, details) && !details.hash.empty())
-+          cachedArt.push_back(artwork.second);
-+      }
- 
-       textureDb.Close();
-     }
-+    // check the art for changes now, the scan may check it later or not at all
-+    for (const std::string& url : cachedArt)
-+      CServiceBroker::GetTextureCache()->BackgroundCacheImage(url);
+-
+-      textureDb.Close();
+-    }
++    CheckArtForChanges(*m_item);
      m_item->ClearArt();
  
      // put together the list of items to refresh
