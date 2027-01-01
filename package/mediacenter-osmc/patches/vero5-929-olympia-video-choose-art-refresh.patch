@@ -1,0 +1,149 @@
+From 58c33468016b49865ced2ba9c08d936a855dd664 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 14 Oct 2024 15:17:24 +0100
+Subject: [PATCH] [Art] Fix #25601 - Refresh art after update in information
+ dialog
+
+[Art] Fix #25601 - Refresh art after update in information dialog.
+(77e6d10)
+
+Fix art announce update after #25812 (e79f6ee)
+
+[Video] Fix item update after art change (0ba8cd5)
+
+Was announcing using the art type instead of the media type
+
+Backported to Kodi 21.3-Omega (a3a448d) for the OSMC vero5 build from
+xbmc/xbmc#25812 and its follow-ups xbmc/xbmc#25858 and 0ba8cd5 of
+xbmc/xbmc#28931, squashed. The announcement that xbmc/xbmc#25812 added
+to CVideoDatabase::SetArtForItem() is left out, as xbmc/xbmc#25858 moved
+it to CVideoItemArtworkHandler::PersistArt(). In
+ChooseAndManageVideoItemArtwork() the result fix of vero5-914 is kept,
+so the chooser list is updated only when the art was changed.
+---
+ xbmc/video/VideoDatabase.cpp              |  5 ++++
+ xbmc/video/VideoDatabase.h                |  2 ++
+ xbmc/video/VideoItemArtworkHandler.cpp    |  2 ++
+ xbmc/video/dialogs/GUIDialogVideoInfo.cpp | 31 ++++++++++++++++++-----
+ 4 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 846f190..799c954 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -4913,6 +4913,11 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
+   }
+ }
+ 
++void CVideoDatabase::UpdateArtForItem(int mediaId, const MediaType& mediaType)
++{
++  AnnounceUpdate(mediaType, mediaId);
++}
++
+ void CVideoDatabase::SetArtForItem(int mediaId, const MediaType &mediaType, const std::map<std::string, std::string> &art)
+ {
+   for (const auto &i : art)
+diff --git a/xbmc/video/VideoDatabase.h b/xbmc/video/VideoDatabase.h
+index a174848..9ef6569 100644
+--- a/xbmc/video/VideoDatabase.h
++++ b/xbmc/video/VideoDatabase.h
+@@ -970,6 +970,8 @@ public:
+   bool GetArtForItem(int mediaId, const MediaType &mediaType, std::map<std::string, std::string> &art);
+   std::string GetArtForItem(int mediaId, const MediaType &mediaType, const std::string &artType);
+ 
++  void UpdateArtForItem(int mediaId, const MediaType& mediaType);
++
+   /*!
+    * \brief Retrieve all art for the given video asset, with optional fallback to the art of the
+    * parent/owner of the asset
+diff --git a/xbmc/video/VideoItemArtworkHandler.cpp b/xbmc/video/VideoItemArtworkHandler.cpp
+index 0401c83..5e9c397 100644
+--- a/xbmc/video/VideoItemArtworkHandler.cpp
++++ b/xbmc/video/VideoItemArtworkHandler.cpp
+@@ -136,6 +136,8 @@ void CVideoItemArtworkHandler::PersistArt(const std::string& art)
+ 
+   videodb.SetArtForItem(m_item->GetVideoInfoTag()->m_iDbId, m_item->GetVideoInfoTag()->m_type,
+                         m_artType, art);
++
++  videodb.UpdateArtForItem(m_item->GetVideoInfoTag()->m_iDbId, m_item->GetVideoInfoTag()->m_type);
+ }
+ 
+ void CVideoItemArtworkHandler::AddItemPathStringToFileBrowserSources(
+diff --git a/xbmc/video/dialogs/GUIDialogVideoInfo.cpp b/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
+index 9c01f9a..ee84311 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
+@@ -890,8 +890,9 @@ void AddHardCodedAndExtendedArtTypes(std::vector<std::string>& artTypes, const C
+ }
+ 
+ // Add art types currently assigned to the media item
+-void AddCurrentArtTypes(std::vector<std::string>& artTypes, const CVideoInfoTag& tag,
+-  CVideoDatabase& db)
++void AddCurrentArtTypes(std::vector<std::string>& artTypes,
++                        const CVideoInfoTag& tag,
++                        CVideoDatabase& db)
+ {
+   std::map<std::string, std::string> currentArt;
+ 
+@@ -909,8 +910,9 @@ void AddCurrentArtTypes(std::vector<std::string>& artTypes, const CVideoInfoTag&
+ }
+ 
+ // Add art types that exist for other media items of the same type
+-void AddMediaTypeArtTypes(std::vector<std::string>& artTypes, const CVideoInfoTag& tag,
+-  CVideoDatabase& db)
++void AddMediaTypeArtTypes(std::vector<std::string>& artTypes,
++                          const CVideoInfoTag& tag,
++                          CVideoDatabase& db)
+ {
+   std::vector<std::string> dbArtTypes;
+   db.GetArtTypes(tag.m_type, dbArtTypes);
+@@ -922,8 +924,9 @@ void AddMediaTypeArtTypes(std::vector<std::string>& artTypes, const CVideoInfoTa
+ }
+ 
+ // Add art types from available but unassigned artwork for this media item
+-void AddAvailableArtTypes(std::vector<std::string>& artTypes, const CVideoInfoTag& tag,
+-  CVideoDatabase& db)
++void AddAvailableArtTypes(std::vector<std::string>& artTypes,
++                          const CVideoInfoTag& tag,
++                          CVideoDatabase& db)
+ {
+   for (const auto& artType : db.GetAvailableArtTypesForItem(tag.m_iDbId, tag.m_type))
+   {
+@@ -956,6 +959,7 @@ public:
+ 
+   bool ChooseArtType();
+   const std::string& GetArtType() const { return m_artType; }
++  void UpdateArtType(const std::string& type, const std::string& art) const;
+ 
+ private:
+   std::shared_ptr<CFileItem> m_item;
+@@ -964,6 +968,15 @@ private:
+   std::string m_artType;
+ };
+ 
++void CArtTypeChooser::UpdateArtType(const std::string& type, const std::string& art) const
++{
++  m_item->SetArt(type, art);
++  if (!m_items.IsEmpty())
++    for (auto& item : m_items)
++      if (item->GetProperty("type") == type)
++        item->SetArt("thumb", art);
++}
++
+ bool CArtTypeChooser::ChooseArtType()
+ {
+   CGUIDialogSelect* dialog =
+@@ -1857,8 +1870,12 @@ bool CGUIDialogVideoInfo::ChooseAndManageVideoItemArtwork(const std::shared_ptr<
+     if (!chooser.ChooseArtType())
+       break;
+ 
+-    if (ManageVideoItemArtwork(item, item->GetVideoInfoTag()->m_type, chooser.GetArtType()))
++    const std::string chosenArtType{chooser.GetArtType()};
++    if (ManageVideoItemArtwork(item, item->GetVideoInfoTag()->m_type, chosenArtType))
++    {
+       result = true;
++      chooser.UpdateArtType(chosenArtType, item->GetArt(chosenArtType));
++    }
+ 
+   } while (true);
+ 
