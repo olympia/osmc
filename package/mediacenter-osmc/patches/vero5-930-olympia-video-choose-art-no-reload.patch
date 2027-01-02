@@ -1,0 +1,250 @@
+From 0e7eeb698850aa264a80ab09df466ad74b5d1508 Mon Sep 17 00:00:00 2001
+From: olympia <olympia@xbmc.org>
+Date: Sat, 2 Jan 2027 01:04:24 +0100
+Subject: [PATCH] [Video] Do not reload all images when choosing art
+
+[Video] Do not reload all images when choosing art (47236b1690)
+
+Choosing an image in Choose art freed the images of every window, and
+leaving Choose art did it again. The window behind the information dialog
+then loaded its images twice, fanart included, and still showed the old
+art, because its list item only gets the new art once the dialog closes.
+
+Images follow a changed url by themselves. Only an image whose file was
+replaced under the same name has to be freed, and it needed the repeated
+loading, because the first one could still get the old cached copy. A
+file last checked less than a day ago was not checked at all.
+
+Cache a chosen image again right away if its file has changed, and free
+the images once, only when that happened or the item already used the
+image.
+
+The home window used the same message to update the art it publishes for
+the recently added items, so it still gets one of its own.
+
+[Video] Keep the unchanged art of a movie when its art was changed (24b0ec812c)
+
+After art was chosen for a movie, closing the information dialog cleared
+all art of its list item and left it to the thumb loader to load it
+again. The background fanart went away and came back even when only the
+poster was changed.
+
+Give the list item the art of the dialog in one step instead, so that
+only the changed images load. Versions and extras keep the old way,
+because the dialog adds the movie's art to an extra. A folder in the
+files view that only holds the movie does not get its art either.
+
+Backported to Kodi 21.3-Omega (a3a448d) for the OSMC vero5 build from
+the branch video-choose-art-no-reload of olympia/xbmc, its two commits
+squashed and without the unit test.
+
+CacheImage() in Omega cannot tell that a file is unchanged, so a chosen
+local image that was already cached is cached again every time. The images
+are still only freed when its hash changed or the item already used it.
+The home window in Omega also loads its own images again for the message
+it gets.
+---
+ xbmc/TextureCacheJob.cpp                  |  9 +++
+ xbmc/TextureCacheJob.h                    |  6 ++
+ xbmc/video/dialogs/GUIDialogVideoInfo.cpp | 78 ++++++++++++++++++++---
+ xbmc/video/windows/GUIWindowVideoBase.cpp | 19 +++++-
+ 4 files changed, 100 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/TextureCacheJob.cpp b/xbmc/TextureCacheJob.cpp
+index b982a32..b82d0aa 100644
+--- a/xbmc/TextureCacheJob.cpp
++++ b/xbmc/TextureCacheJob.cpp
+@@ -100,6 +100,15 @@ bool ShouldCheckForChanges(const std::string& additional_info, const std::string
+ }
+ } // namespace
+ 
++bool CTextureCacheJob::IsCheckedForChanges(const std::string& url)
++{
++  std::string additional_info;
++  unsigned int width, height;
++  CPictureScalingAlgorithm::Algorithm scalingAlgorithm;
++  const std::string image{DecodeImageURL(url, width, height, scalingAlgorithm, additional_info)};
++  return ShouldCheckForChanges(additional_info, image);
++}
++
+ bool CTextureCacheJob::CacheTexture()
+ {
+   // unwrap the URL as required
+diff --git a/xbmc/TextureCacheJob.h b/xbmc/TextureCacheJob.h
+index c5d61d5..97e1d5b 100644
+--- a/xbmc/TextureCacheJob.h
++++ b/xbmc/TextureCacheJob.h
+@@ -67,6 +67,12 @@ public:
+ 
+   static bool ResizeTexture(const std::string &url, uint8_t* &result, size_t &result_size);
+ 
++  /*! \brief Whether an image is cached again when its source changes
++   \param url location of the image
++   \return false for an image served via HTTP and for a special generated image
++   */
++  static bool IsCheckedForChanges(const std::string& url);
++
+   std::string m_url;
+   std::string m_oldHash;
+   CTextureDetails m_details;
+diff --git a/xbmc/video/dialogs/GUIDialogVideoInfo.cpp b/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
+index ee84311..28a2934 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoInfo.cpp
+@@ -10,10 +10,13 @@
+ 
+ #include "ContextMenuManager.h"
+ #include "FileItem.h"
++#include "GUILargeTextureManager.h"
+ #include "GUIPassword.h"
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
+ #include "TextureCache.h"
++#include "TextureCacheJob.h"
++#include "TextureDatabase.h"
+ #include "Util.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogFileBrowser.h"
+@@ -45,6 +48,7 @@
+ #include "storage/MediaManager.h"
+ #include "threads/IRunnable.h"
+ #include "utils/FileUtils.h"
++#include "utils/RecentlyAddedJob.h"
+ #include "utils/SortUtils.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+@@ -559,13 +563,6 @@ void CGUIDialogVideoInfo::Update()
+     pImageControl->FreeResources();
+     pImageControl->SetFileName(m_movieItem->GetArt("thumb"));
+   }
+-  // tell our GUI to completely reload all controls (as some of them
+-  // are likely to have had this image in use so will need refreshing)
+-  if (m_hasUpdatedThumb)
+-  {
+-    CGUIMessage reload(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS, 0, m_movieItem);
+-    CServiceBroker::GetGUI()->GetWindowManager().SendMessage(reload);
+-  }
+ }
+ 
+ bool CGUIDialogVideoInfo::NeedRefresh() const
+@@ -1929,6 +1926,49 @@ private:
+   std::vector<std::string> m_remoteArt;
+   std::string m_localArt;
+ };
++
++//! Caches an image again if its file has changed, no matter when it was last checked
++class CAsyncRecacheArt : private IRunnable
++{
++public:
++  explicit CAsyncRecacheArt(const std::string& url) : m_url(url) {}
++
++  //! \return true if the cached copy was replaced
++  bool Recache()
++  {
++    if (!m_url.empty())
++      CGUIDialogBusy::Wait(this, 100, false);
++    return m_isReplaced;
++  }
++
++private:
++  // IRunnable implementation
++  void Run() override
++  {
++    const std::string cacheKey{CTextureUtils::UnwrapImageURL(m_url)};
++    if (!CTextureCacheJob::IsCheckedForChanges(cacheKey))
++      return;
++
++    CTextureDatabase textureDb;
++    if (!textureDb.Open())
++      return;
++
++    textureDb.InvalidateCachedTexture(cacheKey);
++    CTextureDetails oldDetails;
++    const bool isCached{textureDb.GetCachedTexture(cacheKey, oldDetails)};
++    textureDb.Close();
++    if (!isCached)
++      return;
++
++    CTextureDetails details;
++    m_isReplaced =
++        !CServiceBroker::GetTextureCache()->CacheImage(m_url, nullptr, &details).empty() &&
++        details.hash != oldDetails.hash;
++  }
++
++  const std::string m_url;
++  bool m_isReplaced{false};
++};
+ } // unnamed namespace
+ 
+ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem>& item,
+@@ -2027,9 +2067,17 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
+   if (!result.empty() && flip)
+     result = CTextureUtils::GetWrappedImageURL(result, "", "flipped");
+ 
++  const bool isFileChanged{CAsyncRecacheArt{result}.Recache()};
++  // an unused texture of the file browser may hold the old picture
++  CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages(true);
++
+   // write the selected artwork to the database
+   artHandler->PersistArt(result);
+ 
++  const CGUIListItem::ArtMap oldArt{item->GetArt()};
++  const bool isAlreadyUsed{!result.empty() &&
++                           std::any_of(oldArt.cbegin(), oldArt.cend(), [&result](const auto& art)
++                                       { return art.second == result; })};
+   item->SetArt(artType, result);
+ 
+   if (item->HasProperty("set_folder_thumb"))
+@@ -2040,8 +2088,20 @@ bool CGUIDialogVideoInfo::ManageVideoItemArtwork(const std::shared_ptr<CFileItem
+   }
+ 
+   CUtil::DeleteVideoDatabaseDirectoryCache();
+-  CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS, 0, item);
+-  CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
++
++  auto& windowManager{CServiceBroker::GetGUI()->GetWindowManager()};
++  if (isAlreadyUsed || isFileChanged)
++  {
++    // an image showing the old content of the file only loads it again once it is freed
++    CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_REFRESH_THUMBS, 0, item);
++    windowManager.SendMessage(msg);
++  }
++  else
++  {
++    // Home publishes the art of the recently added items as window properties
++    CGUIMessage msg(GUI_MSG_NOTIFY_ALL, WINDOW_HOME, 0, GUI_MSG_REFRESH_THUMBS, Video | Audio);
++    windowManager.SendMessage(msg, WINDOW_HOME);
++  }
+ 
+   return true;
+ }
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 15aa840..403b6cc 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -674,9 +674,22 @@ bool CGUIWindowVideoBase::UpdateMovieListItem(const std::string& listItemPath,
+     listItem->Select(selected);
+   }
+ 
+-  listItem->ClearArt();
+-  listItem->FillInDefaultIcon();
+-  listItem->FreeMemory(true);
++  // a folder in the files view may only hold the movie
++  const bool isListedMovie{listItem->HasVideoInfoTag() &&
++                           listItem->GetVideoInfoTag()->m_type == MediaTypeMovie &&
++                           listItem->GetVideoInfoTag()->m_iDbId == item.GetVideoInfoTag()->m_iDbId};
++  if (!infoRefreshed && isListedMovie && !VIDEO::IsVideoAssetFile(*listItem))
++  {
++    // clearing the art first would make the unchanged images load again as well
++    listItem->SetArt(item.GetArt());
++    listItem->SetProperty("libraryartfilled", false);
++  }
++  else
++  {
++    listItem->ClearArt();
++    listItem->FillInDefaultIcon();
++    listItem->FreeMemory(true);
++  }
+ 
+   if (newItem)
+   {
